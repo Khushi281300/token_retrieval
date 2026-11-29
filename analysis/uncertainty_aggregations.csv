@@ -1,0 +1,7 @@
+Aggregation Level,Units Count,Mean Uncertainty (NLL),Min Probability,Max Uncertainty,Notes,Language
+Token-level (Baseline),24,0.2158,0.1862,Max Entropy: 2.7125,Distorted by sub-word fragmentation in Indic scripts,Hindi
+Word-level (Sum log-p),5,1.036,0.0196,Max Word NLL: 3.9328,Re-aggregates sub-token fragments into semantic word units,Hindi
+Grapheme-normalized (Bits),15,0.4982,N/A,Nats/Grapheme: 0.3453,Script-invariant bits per extended grapheme cluster,Hindi
+Token-level (Baseline),10,0.0902,0.5397,Max Entropy: 0.9206,Distorted by sub-word fragmentation in Indic scripts,English
+Word-level (Sum log-p),7,0.1289,0.5397,Max Word NLL: 0.6168,Re-aggregates sub-token fragments into semantic word units,English
+Grapheme-normalized (Bits),34,0.0383,N/A,Nats/Grapheme: 0.0265,Script-invariant bits per extended grapheme cluster,English
