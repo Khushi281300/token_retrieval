@@ -50,7 +50,8 @@ from src.metrics import (
     compute_exact_match,
     compute_copy_rate,
     compute_cohen_kappa,
-    bootstrap_threshold_ci
+    bootstrap_threshold_ci,
+    paired_bootstrap_test
 )
 
 
@@ -120,6 +121,440 @@ def load_dataset_or_fail(
 
     print(f"Loaded {len(raw_data)} items from '{dataset_name_or_path}' (Dev: {len(dev_set)}, Test: {len(test_set)}, Corpus: {len(corpus)})")
     return dev_set, test_set, corpus
+
+
+def evaluate_scientific_tables(
+    all_test_records: List[Dict[str, Any]],
+    calibrated_taus: Dict[str, Any],
+    fixed_tau_greedy: float,
+    primary_target_rate: float,
+    target_rates: List[float],
+    decoders_config: List[Dict[str, Any]],
+    output_dir: str,
+    timestamp: str,
+    commit_hash: str,
+    model_name: str,
+    compute_dtype: str,
+    score_type: str,
+    entropy_unit: str,
+    load_in_4bit: bool,
+    corpus_size: int,
+    kappa_results: Optional[Dict[str, float]] = None,
+    teacher_forced_results: Optional[Dict[str, Any]] = None,
+    num_dev_questions: int = 500,
+    use_raw: bool = True,
+    equivalence_margin: float = 0.025,
+    copy_rate_threshold: float = -0.05
+) -> Dict[str, Any]:
+    """
+    Offline scientific table computation with paired bootstrap hypothesis testing.
+    Computes Table 1, Table 2 (with delta F1 vs Greedy and equivalence testing),
+    Table 3 (with delta 3-gram copy rate test), and Table 4 (Baselines).
+    """
+    N = len(all_test_records)
+    print("\n" + "=" * 80)
+    print(f"OFFLINE SCIENTIFIC TABLE EVALUATION (N = {N} Test Questions)")
+    print("=" * 80)
+
+    # Table 4: Baselines
+    greedy_draft_f1s = [r["drafts"]["greedy"][0]["f1_draft"] for r in all_test_records]
+    greedy_draft_ems = [r["drafts"]["greedy"][0]["em_draft"] for r in all_test_records]
+    retrieved_f1s = [r["f1_retrieved"] for r in all_test_records]
+    retrieved_ems = [r["em_retrieved"] for r in all_test_records]
+    recall_3s = [r["recall_at_3"] for r in all_test_records]
+    oracle_f1s = [r["f1_oracle"] for r in all_test_records]
+    oracle_ems = [r["em_oracle"] for r in all_test_records]
+
+    rng_rand = random.Random(42)
+    rand_triggers = [rng_rand.random() < primary_target_rate for _ in range(N)]
+    rand_f1s = [retrieved_f1s[i] if rand_triggers[i] else greedy_draft_f1s[i] for i in range(N)]
+    rand_ems = [retrieved_ems[i] if rand_triggers[i] else greedy_draft_ems[i] for i in range(N)]
+
+    baselines_results = {
+        "no_retrieval": {"f1": float(np.mean(greedy_draft_f1s)), "em": float(np.mean(greedy_draft_ems)), "retrieval_rate": 0.0},
+        "always_retrieve": {"f1": float(np.mean(retrieved_f1s)), "em": float(np.mean(retrieved_ems)), "recall_at_3": float(np.mean(recall_3s)), "retrieval_rate": 1.0},
+        "random_trigger_40": {"f1": float(np.mean(rand_f1s)), "em": float(np.mean(rand_ems)), "retrieval_rate": float(np.mean(rand_triggers))},
+        "oracle": {"f1": float(np.mean(oracle_f1s)), "em": float(np.mean(oracle_ems)), "retrieval_rate": 1.0}
+    }
+
+    # Granular records JSONL
+    jsonl_records_file = os.path.join(output_dir, f"experiment_records_{timestamp}.jsonl")
+    f_jsonl = open(jsonl_records_file, "w", encoding="utf-8")
+
+    # Table 1: Fixed Threshold (RQ1a) & Table 2: Matched Rate (RQ1b)
+    table1_fixed_results = {}
+    table2_matched_results = {}
+    greedy_matched_primary_f1s = None
+
+    for dec in decoders_config:
+        dec_name = dec["name"]
+        seeds = dec["seeds"]
+
+        seed_fixed_rates, seed_fixed_f1s, seed_fixed_ems = [], [], []
+        seed_matched_rates_dict = {r: [] for r in target_rates}
+        seed_matched_f1s_dict = {r: [] for r in target_rates}
+        seed_matched_ems_dict = {r: [] for r in target_rates}
+        seed_matched_recall_dict = {r: [] for r in target_rates}
+
+        for s_idx, seed_val in enumerate(seeds):
+            fixed_fired_count = 0
+            fixed_f1_list, fixed_em_list = [], []
+
+            matched_fired_counts = {r: 0 for r in target_rates}
+            matched_f1_lists = {r: [] for r in target_rates}
+            matched_em_lists = {r: [] for r in target_rates}
+            matched_recalls = {r: [] for r in target_rates}
+
+            for q_idx, q_rec in enumerate(all_test_records):
+                d_info = q_rec["drafts"][dec_name][s_idx]
+                ent_score = d_info["raw_max_entropy"] if use_raw else d_info["adjusted_max_entropy"]
+
+                # Fixed tau check
+                f_fired = bool(ent_score > fixed_tau_greedy)
+                if f_fired:
+                    fixed_fired_count += 1
+                    fixed_f1_list.append(q_rec["f1_retrieved"])
+                    fixed_em_list.append(q_rec["em_retrieved"])
+                else:
+                    fixed_f1_list.append(d_info["f1_draft"])
+                    fixed_em_list.append(d_info["em_draft"])
+
+                # Matched tau check across rates
+                for r in target_rates:
+                    tau_m = calibrated_taus[dec_name][r]["tau"]
+                    m_fired = bool(ent_score > tau_m)
+                    if m_fired:
+                        matched_fired_counts[r] += 1
+                        matched_f1_lists[r].append(q_rec["f1_retrieved"])
+                        matched_em_lists[r].append(q_rec["em_retrieved"])
+                        matched_recalls[r].append(q_rec["recall_at_3"])
+                    else:
+                        matched_f1_lists[r].append(d_info["f1_draft"])
+                        matched_em_lists[r].append(d_info["em_draft"])
+
+                # Write granular row to JSONL
+                primary_m_fired = bool(ent_score > calibrated_taus[dec_name][primary_target_rate]["tau"])
+                final_ans_str = q_rec.get("final_ans_retrieved", "") if primary_m_fired else d_info["draft_text"]
+                row = {
+                    "git_commit_hash": commit_hash,
+                    "question_id": q_rec["question_id"],
+                    "question": q_rec["question"],
+                    "decoder": dec_name,
+                    "seed": seed_val,
+                    "draft_len": d_info["draft_len"],
+                    "draft_text": d_info["draft_text"],
+                    "distinct_1": d_info["distinct_1"],
+                    "distinct_2": d_info["distinct_2"],
+                    "distinct_3": d_info["distinct_3"],
+                    "contrastive_alpha": d_info["contrastive_alpha"],
+                    "contrastive_k": d_info["contrastive_k"],
+                    "raw_max_entropy": d_info["raw_max_entropy"],
+                    "raw_mean_entropy": d_info["raw_mean_entropy"],
+                    "adjusted_max_entropy": d_info["adjusted_max_entropy"],
+                    "tau_fixed": fixed_tau_greedy,
+                    "tau_matched_40": calibrated_taus[dec_name][primary_target_rate]["tau"],
+                    "fixed_retrieval_fired": f_fired,
+                    "matched_retrieval_fired": primary_m_fired,
+                    "retrieved_passage_ids": q_rec["retrieved_passage_ids"],
+                    "recall_at_3": q_rec["recall_at_3"] if primary_m_fired else False,
+                    "final_answer": final_ans_str,
+                    "f1": q_rec["f1_retrieved"] if primary_m_fired else d_info["f1_draft"],
+                    "em": q_rec["em_retrieved"] if primary_m_fired else d_info["em_draft"],
+                    "copy_rate_3": q_rec["copy_rate_greedy"] if primary_m_fired else 0.0
+                }
+                f_jsonl.write(json.dumps(row) + "\n")
+
+            if dec_name == "greedy" and s_idx == 0:
+                greedy_matched_primary_f1s = list(matched_f1_lists[primary_target_rate])
+
+            seed_fixed_rates.append(fixed_fired_count / N)
+            seed_fixed_f1s.append(float(np.mean(fixed_f1_list)))
+            seed_fixed_ems.append(float(np.mean(fixed_em_list)))
+
+            for r in target_rates:
+                seed_matched_rates_dict[r].append(matched_fired_counts[r] / N)
+                seed_matched_f1s_dict[r].append(float(np.mean(matched_f1_lists[r])))
+                seed_matched_ems_dict[r].append(float(np.mean(matched_em_lists[r])))
+                seed_matched_recall_dict[r].append(float(np.mean(matched_recalls[r])) if matched_recalls[r] else 0.0)
+
+        # Table 1 stats
+        table1_fixed_results[dec_name] = {
+            "retrieval_rate": float(np.mean(seed_fixed_rates)),
+            "retrieval_rate_std": float(np.std(seed_fixed_rates)),
+            "f1": float(np.mean(seed_fixed_f1s)),
+            "f1_std": float(np.std(seed_fixed_f1s)),
+            "em": float(np.mean(seed_fixed_ems)),
+            "em_std": float(np.std(seed_fixed_ems))
+        }
+
+        # Paired bootstrap test vs Greedy at primary matched rate (RQ1b)
+        if dec_name != "greedy" and greedy_matched_primary_f1s is not None:
+            q_f1s = [
+                float(np.mean([
+                    (q_rec["f1_retrieved"] if (q_rec["drafts"][dec_name][s]["raw_max_entropy"] if use_raw else q_rec["drafts"][dec_name][s]["adjusted_max_entropy"]) > calibrated_taus[dec_name][primary_target_rate]["tau"] else q_rec["drafts"][dec_name][s]["f1_draft"])
+                    for s in range(len(seeds))
+                ]))
+                for q_rec in all_test_records
+            ]
+            boot_res = paired_bootstrap_test(scores_a=q_f1s, scores_b=greedy_matched_primary_f1s, num_bootstraps=1000)
+            delta_f1 = boot_res["mean_diff"]
+            delta_f1_ci = [boot_res["ci_lower"], boot_res["ci_upper"]]
+            delta_f1_se = boot_res["se"]
+            p_val = boot_res["p_value"]
+            within_margin = bool(abs(delta_f1) <= equivalence_margin)
+        else:
+            delta_f1 = 0.0
+            delta_f1_ci = [0.0, 0.0]
+            delta_f1_se = 0.0
+            p_val = 1.0
+            within_margin = True
+
+        # Table 2 stats
+        table2_matched_results[dec_name] = {
+            "tau_matched": calibrated_taus[dec_name][primary_target_rate]["tau"],
+            "tau_ci": [calibrated_taus[dec_name][primary_target_rate]["ci_lower"], calibrated_taus[dec_name][primary_target_rate]["ci_upper"]],
+            "retrieval_rate": float(np.mean(seed_matched_rates_dict[primary_target_rate])),
+            "retrieval_rate_std": float(np.std(seed_matched_rates_dict[primary_target_rate])),
+            "f1": float(np.mean(seed_matched_f1s_dict[primary_target_rate])),
+            "f1_std": float(np.std(seed_matched_f1s_dict[primary_target_rate])),
+            "em": float(np.mean(seed_matched_ems_dict[primary_target_rate])),
+            "em_std": float(np.std(seed_matched_ems_dict[primary_target_rate])),
+            "recall_at_3": float(np.mean(seed_matched_recall_dict[primary_target_rate])),
+            "delta_f1_vs_greedy": delta_f1,
+            "delta_f1_ci": delta_f1_ci,
+            "delta_f1_se": delta_f1_se,
+            "p_value_vs_greedy": p_val,
+            "within_equivalence_margin_0_025": within_margin,
+            "curve_rates": {
+                f"{r:.0%}": {
+                    "tau": calibrated_taus[dec_name][r]["tau"],
+                    "test_rate": float(np.mean(seed_matched_rates_dict[r])),
+                    "f1": float(np.mean(seed_matched_f1s_dict[r])),
+                    "em": float(np.mean(seed_matched_ems_dict[r]))
+                } for r in target_rates
+            }
+        }
+
+    # Table 3: Secondary Design (RQ1c - Copy Rate on triggered items under Greedy tau)
+    results_answer_decoder = {}
+    greedy_triggered_indices = [
+        i for i, r in enumerate(all_test_records)
+        if r["drafts"]["greedy"][0]["raw_max_entropy"] > fixed_tau_greedy
+    ]
+    if not greedy_triggered_indices:
+        greedy_triggered_indices = list(range(min(50, N)))
+
+    f1_g_ans = [all_test_records[i]["f1_retrieved"] for i in greedy_triggered_indices]
+    em_g_ans = [all_test_records[i]["em_retrieved"] for i in greedy_triggered_indices]
+    copy_g_ans = [all_test_records[i]["copy_rate_greedy"] for i in greedy_triggered_indices]
+
+    f1_c_ans = [all_test_records[i]["f1_retrieved_con"] for i in greedy_triggered_indices]
+    em_c_ans = [all_test_records[i]["em_retrieved_con"] for i in greedy_triggered_indices]
+    copy_c_ans = [all_test_records[i]["copy_rate_con"] for i in greedy_triggered_indices]
+
+    boot_copy = paired_bootstrap_test(scores_a=copy_c_ans, scores_b=copy_g_ans, num_bootstraps=1000)
+    copy_penalty_confirmed = bool(boot_copy["mean_diff"] < copy_rate_threshold and boot_copy["p_value"] < 0.05)
+
+    results_answer_decoder["greedy"] = {
+        "f1": float(np.mean(f1_g_ans)),
+        "em": float(np.mean(em_g_ans)),
+        "copy_rate_3": float(np.mean(copy_g_ans)),
+        "evaluated_questions": len(greedy_triggered_indices)
+    }
+    results_answer_decoder["contrastive_search"] = {
+        "f1": float(np.mean(f1_c_ans)),
+        "em": float(np.mean(em_c_ans)),
+        "copy_rate_3": float(np.mean(copy_c_ans)),
+        "evaluated_questions": len(greedy_triggered_indices)
+    }
+    results_answer_decoder["paired_bootstrap_test"] = {
+        "delta_copy_rate_3": boot_copy["mean_diff"],
+        "ci_95": [boot_copy["ci_lower"], boot_copy["ci_upper"]],
+        "se": boot_copy["se"],
+        "p_value": boot_copy["p_value"],
+        "copy_penalty_confirmed": copy_penalty_confirmed,
+        "criterion": f"delta < {copy_rate_threshold} and p < 0.05"
+    }
+
+    f_jsonl.close()
+
+    # PRINT SCIENTIFIC TABLES
+    print("\n" + "=" * 80)
+    print(f"TABLE 1: FIXED-THRESHOLD COMPARISON (RQ1a) [tau_fixed = {fixed_tau_greedy:.4f}]")
+    print("Primary Design: Answer Decoder = GREEDY strictly")
+    print("=" * 80)
+    print(f"{'Draft Decoder':<22} | {'Retrieval Rate':<18} | {'Answer F1':<15} | {'Exact Match':<12}")
+    print("-" * 80)
+    for dec, s in table1_fixed_results.items():
+        rate_str = f"{s['retrieval_rate']:.1%} (+/- {s['retrieval_rate_std']:.1%})" if s['retrieval_rate_std'] > 0 else f"{s['retrieval_rate']:.1%}"
+        f1_str = f"{s['f1']:.4f} (+/- {s['f1_std']:.4f})" if s['f1_std'] > 0 else f"{s['f1']:.4f}"
+        em_str = f"{s['em']:.4f} (+/- {s['em_std']:.4f})" if s['em_std'] > 0 else f"{s['em']:.4f}"
+        print(f"{dec:<22} | {rate_str:<18} | {f1_str:<15} | {em_str:<12}")
+
+    print("\n" + "=" * 95)
+    print(f"TABLE 2: MATCHED-RETRIEVAL-RATE COMPARISON (RQ1b) [Target Rate = {primary_target_rate:.0%}]")
+    print(f"Primary Design: Answer Decoder = GREEDY strictly | Frozen Equivalence Margin: +/- {equivalence_margin:.3f}")
+    print("=" * 95)
+    print(f"{'Draft Decoder':<19} | {'Tuned tau (95% CI)':<22} | {'Rate':<8} | {'F1':<8} | {'EM':<8} | {'ΔF1 vs Greedy (95% CI, p)':<25}")
+    print("-" * 95)
+    for dec, s in table2_matched_results.items():
+        tau_ci_str = f"{s['tau_matched']:.4f} [{s['tau_ci'][0]:.2f}, {s['tau_ci'][1]:.2f}]"
+        rate_str = f"{s['retrieval_rate']:.1%}"
+        f1_str = f"{s['f1']:.4f}"
+        em_str = f"{s['em']:.4f}"
+        if dec == "greedy":
+            delta_str = "reference (baseline)"
+        else:
+            ci = s["delta_f1_ci"]
+            equiv_flag = "✓ Equiv" if s["within_equivalence_margin_0_025"] else "✗ Diff"
+            delta_str = f"{s['delta_f1_vs_greedy']:+.4f} [{ci[0]:+.3f}, {ci[1]:+.3f}] p={s['p_value_vs_greedy']:.3f} ({equiv_flag})"
+        print(f"{dec:<19} | {tau_ci_str:<22} | {rate_str:<8} | {f1_str:<8} | {em_str:<8} | {delta_str:<25}")
+
+    print("\n" + "=" * 80)
+    print("TABLE 3: ANSWER DECODER CONTEXT COPY PENALTY (RQ1c)")
+    print(f"Secondary Design: Evaluated on {len(greedy_triggered_indices)} questions where Greedy draft triggered retrieval")
+    print("=" * 80)
+    print(f"{'Answer Decoder':<20} | {'Answer F1':<15} | {'Exact Match':<15} | {'Context Copy Rate (3-gram)':<25}")
+    print("-" * 80)
+    for dec in ["greedy", "contrastive_search"]:
+        s = results_answer_decoder[dec]
+        print(f"{dec:<20} | {s['f1']:<15.4f} | {s['em']:<15.4f} | {s['copy_rate_3']:<25.4f}")
+    
+    ci_cp = results_answer_decoder["paired_bootstrap_test"]["ci_95"]
+    print("-" * 80)
+    print(f"Paired Bootstrap: ΔCopyRate_3 = {results_answer_decoder['paired_bootstrap_test']['delta_copy_rate_3']:+.4f} [{ci_cp[0]:+.4f}, {ci_cp[1]:+.4f}] (p = {results_answer_decoder['paired_bootstrap_test']['p_value']:.4f})")
+    print(f"Copy Rate Penalty Criterion (Δ < {copy_rate_threshold}): {'CONFIRMED (Hypothesis Supported) ✓' if results_answer_decoder['paired_bootstrap_test']['copy_penalty_confirmed'] else 'NOT CONFIRMED'}")
+
+    print("\n" + "=" * 80)
+    print("TABLE 4: BASELINES & CONTROLS")
+    print("=" * 80)
+    for b_name, b_data in baselines_results.items():
+        print(f"{b_name:<25} | F1 = {b_data['f1']:.4f} | EM = {b_data['em']:.4f} | Rate = {b_data.get('retrieval_rate', 0.0):.1%}")
+
+    # Save complete JSON
+    out_file = os.path.join(output_dir, f"full_experiment_{timestamp}.json")
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump({
+            "metadata": {
+                "timestamp": timestamp,
+                "git_commit_hash": commit_hash,
+                "model_name": model_name,
+                "compute_dtype": compute_dtype,
+                "score_type": score_type,
+                "entropy_unit": entropy_unit,
+                "load_in_4bit": load_in_4bit,
+                "primary_target_rate": primary_target_rate,
+                "target_rates": target_rates,
+                "num_dev_questions": num_dev_questions,
+                "num_test_questions": len(all_test_records),
+                "num_corpus_passages": corpus_size,
+                "frozen_equivalence_margin": equivalence_margin,
+                "copy_rate_threshold": copy_rate_threshold
+            },
+            "dev_calibration": calibrated_taus,
+            "dev_cohen_kappa_vs_greedy": kappa_results or {},
+            "dev_teacher_forced_control": teacher_forced_results or {},
+            "table1_fixed_threshold": table1_fixed_results,
+            "table2_matched_rate": table2_matched_results,
+            "table3_answer_decoder": results_answer_decoder,
+            "table4_baselines": baselines_results,
+            "jsonl_records_file": jsonl_records_file
+        }, f, indent=2)
+
+    print(f"\n[SUCCESS] Scientific JSON summary saved to: {out_file}")
+    print(f"[SUCCESS] Granular per-item JSONL records saved to: {jsonl_records_file}\n")
+    return table2_matched_results
+
+
+def merge_and_evaluate_shards(
+    output_dir: str = "runs",
+    calibrated_tau_file: Optional[str] = None,
+    primary_target_rate: float = 0.40,
+    target_rates: Optional[List[float]] = None,
+    score_type: str = "raw",
+    entropy_unit: str = "nats",
+    model_name: str = "allenai/OLMo-2-1124-7B-Instruct"
+):
+    """
+    Finds and merges all cached test shard JSONL files, deduplicating questions,
+    and runs offline scientific table evaluation with bootstrap tests.
+    Enables zero-GPU offline aggregation after multi-GPU parallel execution!
+    """
+    import glob
+    if target_rates is None:
+        target_rates = [0.20, 0.40, 0.60]
+
+    commit_hash = get_git_commit_hash()
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+    # Search for shard cache files
+    shard_files = sorted(glob.glob(os.path.join(output_dir, "test_cache_shard_*.jsonl")))
+    if not shard_files:
+        shard_files = sorted(glob.glob(os.path.join(output_dir, "test_cache_*.jsonl")))
+
+    if not shard_files:
+        raise FileNotFoundError(f"No cached test files found in '{output_dir}'. Run shard generation first.")
+
+    print(f"\n[MERGE SHARDS] Found {len(shard_files)} cache files:")
+    for sf in shard_files:
+        print(f"  * {sf}")
+
+    all_records_map = {}
+    for sf in shard_files:
+        with open(sf, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    all_records_map[rec["question_id"]] = rec
+
+    all_test_records = list(all_records_map.values())
+    print(f"[MERGE SHARDS] Total unique test questions merged: {len(all_test_records)}")
+
+    # Load calibration
+    if not calibrated_tau_file:
+        calibrated_tau_file = os.path.join("configs", "dev_calibrated_taus.json")
+
+    with open(calibrated_tau_file, "r", encoding="utf-8") as f_tau:
+        saved_calib = json.load(f_tau)
+
+    calibrated_taus = {}
+    for dec, r_dict in saved_calib["calibrated_taus"].items():
+        calibrated_taus[dec] = {}
+        for r_str, ci in r_dict.items():
+            calibrated_taus[dec][float(r_str)] = ci
+
+    fixed_tau_greedy = saved_calib.get("fixed_tau_greedy", calibrated_taus["greedy"][primary_target_rate]["tau"])
+    kappa_results = saved_calib.get("cohen_kappa_vs_greedy", {})
+    teacher_forced_results = saved_calib.get("teacher_forced_control", {})
+
+    decoders_config = [
+        {"name": "greedy", "seeds": [None], "kwargs": {}},
+        {"name": "beam_search", "seeds": [None], "kwargs": {"num_beams": 5}},
+        {"name": "contrastive_search", "seeds": [None], "kwargs": {"penalty_alpha": 0.6, "top_k": 4}},
+        {"name": "nucleus_sampling", "seeds": [42, 43, 44], "kwargs": {"temperature": 0.7, "top_p": 0.9}},
+    ]
+
+    evaluate_scientific_tables(
+        all_test_records=all_test_records,
+        calibrated_taus=calibrated_taus,
+        fixed_tau_greedy=fixed_tau_greedy,
+        primary_target_rate=primary_target_rate,
+        target_rates=target_rates,
+        decoders_config=decoders_config,
+        output_dir=output_dir,
+        timestamp=f"merged_{timestamp}",
+        commit_hash=commit_hash,
+        model_name=model_name,
+        compute_dtype="torch.float16",
+        score_type=score_type,
+        entropy_unit=entropy_unit,
+        load_in_4bit=True,
+        corpus_size=2600,
+        kappa_results=kappa_results,
+        teacher_forced_results=teacher_forced_results,
+        num_dev_questions=saved_calib.get("metadata", {}).get("num_dev", 500),
+        use_raw=(score_type == "raw")
+    )
 
 
 def run_full_pipeline_experiment(
@@ -594,9 +1029,11 @@ def run_full_pipeline_experiment(
             "f1_retrieved": f1_retrieved,
             "em_retrieved": em_retrieved,
             "copy_rate_greedy": copy_rate_greedy,
+            "final_ans_retrieved": final_ans_retrieved,
             "f1_retrieved_con": f1_retrieved_con,
             "em_retrieved_con": em_retrieved_con,
             "copy_rate_con": copy_rate_con,
+            "final_ans_con": final_ans_con,
             "f1_oracle": f1_oracle,
             "em_oracle": em_oracle,
             "drafts": draft_records
@@ -609,259 +1046,29 @@ def run_full_pipeline_experiment(
     print(f"\n[DONE] Cached all {len(all_test_records)} test questions.")
 
     # =========================================================================
-    # OFFLINE TABLE COMPUTATION (Instant sub-second evaluation)
+    # OFFLINE SCIENTIFIC TABLE COMPUTATION & BOOTSTRAP HYPOTHESIS TESTING
     # =========================================================================
-    N = len(all_test_records)
-    print("\n--- COMPUTING SCIENTIFIC TABLES OFFLINE ---")
-
-    # Table 4: Baselines
-    greedy_draft_f1s = [r["drafts"]["greedy"][0]["f1_draft"] for r in all_test_records]
-    greedy_draft_ems = [r["drafts"]["greedy"][0]["em_draft"] for r in all_test_records]
-    retrieved_f1s = [r["f1_retrieved"] for r in all_test_records]
-    retrieved_ems = [r["em_retrieved"] for r in all_test_records]
-    recall_3s = [r["recall_at_3"] for r in all_test_records]
-    oracle_f1s = [r["f1_oracle"] for r in all_test_records]
-    oracle_ems = [r["em_oracle"] for r in all_test_records]
-
-    rng_rand = random.Random(42)
-    rand_triggers = [rng_rand.random() < primary_target_rate for _ in range(N)]
-    rand_f1s = [retrieved_f1s[i] if rand_triggers[i] else greedy_draft_f1s[i] for i in range(N)]
-    rand_ems = [retrieved_ems[i] if rand_triggers[i] else greedy_draft_ems[i] for i in range(N)]
-
-    baselines_results = {
-        "no_retrieval": {"f1": float(np.mean(greedy_draft_f1s)), "em": float(np.mean(greedy_draft_ems)), "retrieval_rate": 0.0},
-        "always_retrieve": {"f1": float(np.mean(retrieved_f1s)), "em": float(np.mean(retrieved_ems)), "recall_at_3": float(np.mean(recall_3s)), "retrieval_rate": 1.0},
-        "random_trigger_40": {"f1": float(np.mean(rand_f1s)), "em": float(np.mean(rand_ems)), "retrieval_rate": float(np.mean(rand_triggers))},
-        "oracle": {"f1": float(np.mean(oracle_f1s)), "em": float(np.mean(oracle_ems)), "retrieval_rate": 1.0}
-    }
-
-    # Table 1: Fixed Threshold (RQ1a) & Table 2: Matched Rate (RQ1b)
-    table1_fixed_results = {}
-    table2_matched_results = {}
-
-    for dec in decoders_config:
-        dec_name = dec["name"]
-        seeds = dec["seeds"]
-
-        seed_fixed_rates, seed_fixed_f1s, seed_fixed_ems = [], [], []
-        seed_matched_rates_dict = {r: [] for r in target_rates}
-        seed_matched_f1s_dict = {r: [] for r in target_rates}
-        seed_matched_ems_dict = {r: [] for r in target_rates}
-        seed_matched_recall_dict = {r: [] for r in target_rates}
-
-        for s_idx, seed_val in enumerate(seeds):
-            fixed_fired_count = 0
-            fixed_f1_list, fixed_em_list = [], []
-
-            matched_fired_counts = {r: 0 for r in target_rates}
-            matched_f1_lists = {r: [] for r in target_rates}
-            matched_em_lists = {r: [] for r in target_rates}
-            matched_recalls = {r: [] for r in target_rates}
-
-            for q_idx, q_rec in enumerate(all_test_records):
-                d_info = q_rec["drafts"][dec_name][s_idx]
-                ent_score = d_info["raw_max_entropy"] if use_raw else d_info["adjusted_max_entropy"]
-
-                # Fixed tau check
-                f_fired = bool(ent_score > fixed_tau_greedy)
-                if f_fired:
-                    fixed_fired_count += 1
-                    fixed_f1_list.append(q_rec["f1_retrieved"])
-                    fixed_em_list.append(q_rec["em_retrieved"])
-                else:
-                    fixed_f1_list.append(d_info["f1_draft"])
-                    fixed_em_list.append(d_info["em_draft"])
-
-                # Matched tau check across rates
-                for r in target_rates:
-                    tau_m = calibrated_taus[dec_name][r]["tau"]
-                    m_fired = bool(ent_score > tau_m)
-                    if m_fired:
-                        matched_fired_counts[r] += 1
-                        matched_f1_lists[r].append(q_rec["f1_retrieved"])
-                        matched_em_lists[r].append(q_rec["em_retrieved"])
-                        matched_recalls[r].append(q_rec["recall_at_3"])
-                    else:
-                        matched_f1_lists[r].append(d_info["f1_draft"])
-                        matched_em_lists[r].append(d_info["em_draft"])
-
-                # Write granular row to JSONL
-                primary_m_fired = bool(ent_score > calibrated_taus[dec_name][primary_target_rate]["tau"])
-                row = {
-                    "git_commit_hash": commit_hash,
-                    "question_id": q_rec["question_id"],
-                    "question": q_rec["question"],
-                    "decoder": dec_name,
-                    "seed": seed_val,
-                    "draft_len": d_info["draft_len"],
-                    "draft_text": d_info["draft_text"],
-                    "distinct_1": d_info["distinct_1"],
-                    "distinct_2": d_info["distinct_2"],
-                    "distinct_3": d_info["distinct_3"],
-                    "contrastive_alpha": d_info["contrastive_alpha"],
-                    "contrastive_k": d_info["contrastive_k"],
-                    "raw_max_entropy": d_info["raw_max_entropy"],
-                    "raw_mean_entropy": d_info["raw_mean_entropy"],
-                    "adjusted_max_entropy": d_info["adjusted_max_entropy"],
-                    "tau_fixed": fixed_tau_greedy,
-                    "tau_matched_40": calibrated_taus[dec_name][primary_target_rate]["tau"],
-                    "fixed_retrieval_fired": f_fired,
-                    "matched_retrieval_fired": primary_m_fired,
-                    "retrieved_passage_ids": q_rec["retrieved_passage_ids"],
-                    "recall_at_3": q_rec["recall_at_3"] if primary_m_fired else False,
-                    "final_answer": final_ans_retrieved if primary_m_fired else d_info["draft_text"],
-                    "f1": q_rec["f1_retrieved"] if primary_m_fired else d_info["f1_draft"],
-                    "em": q_rec["em_retrieved"] if primary_m_fired else d_info["em_draft"],
-                    "copy_rate_3": q_rec["copy_rate_greedy"] if primary_m_fired else 0.0
-                }
-                f_jsonl.write(json.dumps(row) + "\n")
-
-            seed_fixed_rates.append(fixed_fired_count / N)
-            seed_fixed_f1s.append(float(np.mean(fixed_f1_list)))
-            seed_fixed_ems.append(float(np.mean(fixed_em_list)))
-
-            for r in target_rates:
-                seed_matched_rates_dict[r].append(matched_fired_counts[r] / N)
-                seed_matched_f1s_dict[r].append(float(np.mean(matched_f1_lists[r])))
-                seed_matched_ems_dict[r].append(float(np.mean(matched_em_lists[r])))
-                seed_matched_recall_dict[r].append(float(np.mean(matched_recalls[r])) if matched_recalls[r] else 0.0)
-
-        # Table 1 stats
-        table1_fixed_results[dec_name] = {
-            "retrieval_rate": float(np.mean(seed_fixed_rates)),
-            "retrieval_rate_std": float(np.std(seed_fixed_rates)),
-            "f1": float(np.mean(seed_fixed_f1s)),
-            "f1_std": float(np.std(seed_fixed_f1s)),
-            "em": float(np.mean(seed_fixed_ems)),
-            "em_std": float(np.std(seed_fixed_ems))
-        }
-
-        # Table 2 stats
-        table2_matched_results[dec_name] = {
-            "tau_matched": calibrated_taus[dec_name][primary_target_rate]["tau"],
-            "tau_ci": [calibrated_taus[dec_name][primary_target_rate]["ci_lower"], calibrated_taus[dec_name][primary_target_rate]["ci_upper"]],
-            "retrieval_rate": float(np.mean(seed_matched_rates_dict[primary_target_rate])),
-            "retrieval_rate_std": float(np.std(seed_matched_rates_dict[primary_target_rate])),
-            "f1": float(np.mean(seed_matched_f1s_dict[primary_target_rate])),
-            "f1_std": float(np.std(seed_matched_f1s_dict[primary_target_rate])),
-            "em": float(np.mean(seed_matched_ems_dict[primary_target_rate])),
-            "em_std": float(np.std(seed_matched_ems_dict[primary_target_rate])),
-            "recall_at_3": float(np.mean(seed_matched_recall_dict[primary_target_rate])),
-            "curve_rates": {
-                f"{r:.0%}": {
-                    "tau": calibrated_taus[dec_name][r]["tau"],
-                    "test_rate": float(np.mean(seed_matched_rates_dict[r])),
-                    "f1": float(np.mean(seed_matched_f1s_dict[r])),
-                    "em": float(np.mean(seed_matched_ems_dict[r]))
-                } for r in target_rates
-            }
-        }
-
-    # Table 3: Secondary Design (RQ1c - Copy Rate on triggered items under Greedy tau)
-    results_answer_decoder = {}
-    greedy_triggered_indices = [
-        i for i, r in enumerate(all_test_records)
-        if r["drafts"]["greedy"][0]["raw_max_entropy"] > fixed_tau_greedy
-    ]
-    if not greedy_triggered_indices:
-        greedy_triggered_indices = list(range(min(50, N)))
-
-    f1_g_ans = [all_test_records[i]["f1_retrieved"] for i in greedy_triggered_indices]
-    em_g_ans = [all_test_records[i]["em_retrieved"] for i in greedy_triggered_indices]
-    copy_g_ans = [all_test_records[i]["copy_rate_greedy"] for i in greedy_triggered_indices]
-
-    f1_c_ans = [all_test_records[i]["f1_retrieved_con"] for i in greedy_triggered_indices]
-    em_c_ans = [all_test_records[i]["em_retrieved_con"] for i in greedy_triggered_indices]
-    copy_c_ans = [all_test_records[i]["copy_rate_con"] for i in greedy_triggered_indices]
-
-    results_answer_decoder["greedy"] = {
-        "f1": float(np.mean(f1_g_ans)),
-        "em": float(np.mean(em_g_ans)),
-        "copy_rate_3": float(np.mean(copy_g_ans)),
-        "evaluated_questions": len(greedy_triggered_indices)
-    }
-    results_answer_decoder["contrastive_search"] = {
-        "f1": float(np.mean(f1_c_ans)),
-        "em": float(np.mean(em_c_ans)),
-        "copy_rate_3": float(np.mean(copy_c_ans)),
-        "evaluated_questions": len(greedy_triggered_indices)
-    }
-
-    f_jsonl.close()
-
-    # =========================================================================
-    # PRINT RESULTS TABLES
-    # =========================================================================
-    print("\n" + "=" * 80)
-    print(f"TABLE 1: FIXED-THRESHOLD COMPARISON (RQ1a) [tau_fixed = {fixed_tau_greedy:.4f}]")
-    print("Primary Design: Answer Decoder = GREEDY strictly")
-    print("=" * 80)
-    print(f"{'Draft Decoder':<22} | {'Retrieval Rate':<18} | {'Answer F1':<15} | {'Exact Match':<12}")
-    print("-" * 80)
-    for dec, s in table1_fixed_results.items():
-        rate_str = f"{s['retrieval_rate']:.1%} (+/- {s['retrieval_rate_std']:.1%})" if s['retrieval_rate_std'] > 0 else f"{s['retrieval_rate']:.1%}"
-        f1_str = f"{s['f1']:.4f} (+/- {s['f1_std']:.4f})" if s['f1_std'] > 0 else f"{s['f1']:.4f}"
-        em_str = f"{s['em']:.4f} (+/- {s['em_std']:.4f})" if s['em_std'] > 0 else f"{s['em']:.4f}"
-        print(f"{dec:<22} | {rate_str:<18} | {f1_str:<15} | {em_str:<12}")
-
-    print("\n" + "=" * 80)
-    print(f"TABLE 2: MATCHED-RETRIEVAL-RATE COMPARISON (RQ1b) [Target Rate = {primary_target_rate:.0%}]")
-    print("Primary Design: Answer Decoder = GREEDY strictly (tau tuned on Dev per decoder)")
-    print("=" * 80)
-    print(f"{'Draft Decoder':<20} | {'Tuned tau (95% CI)':<22} | {'Test Retrieval Rate':<20} | {'Answer F1':<15} | {'EM':<10}")
-    print("-" * 80)
-    for dec, s in table2_matched_results.items():
-        tau_ci_str = f"{s['tau_matched']:.4f} [{s['tau_ci'][0]:.2f}, {s['tau_ci'][1]:.2f}]"
-        rate_str = f"{s['retrieval_rate']:.1%} (+/- {s['retrieval_rate_std']:.1%})" if s['retrieval_rate_std'] > 0 else f"{s['retrieval_rate']:.1%}"
-        f1_str = f"{s['f1']:.4f} (+/- {s['f1_std']:.4f})" if s['f1_std'] > 0 else f"{s['f1']:.4f}"
-        em_str = f"{s['em']:.4f} (+/- {s['em_std']:.4f})" if s['em_std'] > 0 else f"{s['em']:.4f}"
-        print(f"{dec:<20} | {tau_ci_str:<22} | {rate_str:<20} | {f1_str:<15} | {em_str:<10}")
-
-    print("\n" + "=" * 80)
-    print("TABLE 3: ANSWER DECODER CONTEXT COPY PENALTY (RQ1c)")
-    print(f"Secondary Design: Evaluated on {len(greedy_triggered_indices)} questions where Greedy draft triggered retrieval")
-    print("=" * 80)
-    print(f"{'Answer Decoder':<20} | {'Answer F1':<15} | {'Exact Match':<15} | {'Context Copy Rate (3-gram)':<25}")
-    print("-" * 80)
-    for dec, s in results_answer_decoder.items():
-        print(f"{dec:<20} | {s['f1']:<15.4f} | {s['em']:<15.4f} | {s['copy_rate_3']:<25.4f}")
-
-    print("\n" + "=" * 80)
-    print("TABLE 4: BASELINES & CONTROLS")
-    print("=" * 80)
-    for b_name, b_data in baselines_results.items():
-        print(f"{b_name:<25} | F1 = {b_data['f1']:.4f} | EM = {b_data['em']:.4f} | Rate = {b_data.get('retrieval_rate', 0.0):.1%}")
-
-    # Save complete JSON
-    out_file = os.path.join(output_dir, f"full_experiment_{timestamp}.json")
-    with open(out_file, "w", encoding="utf-8") as f:
-        json.dump({
-            "metadata": {
-                "timestamp": timestamp,
-                "git_commit_hash": commit_hash,
-                "model_name": model_name,
-                "compute_dtype": str(compute_dtype),
-                "score_type": score_type,
-                "entropy_unit": entropy_unit,
-                "load_in_4bit": load_in_4bit,
-                "primary_target_rate": primary_target_rate,
-                "target_rates": target_rates,
-                "num_dev_questions": len(dev_set),
-                "num_test_questions": len(all_test_records),
-                "num_corpus_passages": len(corpus)
-            },
-            "dev_calibration": calibrated_taus,
-            "dev_cohen_kappa_vs_greedy": kappa_results,
-            "dev_teacher_forced_control": teacher_forced_results,
-            "table1_fixed_threshold": table1_fixed_results,
-            "table2_matched_rate": table2_matched_results,
-            "table3_answer_decoder": results_answer_decoder,
-            "table4_baselines": baselines_results,
-            "jsonl_records_file": jsonl_records_file
-        }, f, indent=2)
-
-    print(f"\n[SUCCESS] Scientific JSON summary saved to: {out_file}")
-    print(f"[SUCCESS] Granular per-item JSONL records saved to: {jsonl_records_file}\n")
+    evaluate_scientific_tables(
+        all_test_records=all_test_records,
+        calibrated_taus=calibrated_taus,
+        fixed_tau_greedy=fixed_tau_greedy,
+        primary_target_rate=primary_target_rate,
+        target_rates=target_rates,
+        decoders_config=decoders_config,
+        output_dir=output_dir,
+        timestamp=timestamp,
+        commit_hash=commit_hash,
+        model_name=model_name,
+        compute_dtype=str(compute_dtype),
+        score_type=score_type,
+        entropy_unit=entropy_unit,
+        load_in_4bit=load_in_4bit,
+        corpus_size=len(corpus),
+        kappa_results=kappa_results,
+        teacher_forced_results=teacher_forced_results,
+        num_dev_questions=len(dev_set),
+        use_raw=use_raw
+    )
 
 
 if __name__ == "__main__":
@@ -881,8 +1088,21 @@ if __name__ == "__main__":
     parser.add_argument("--calibrated_tau_file", type=str, default=None, help="Path to precomputed Dev calibration JSON")
     parser.add_argument("--num_shards", type=int, default=1, help="Total number of GPU shards for parallel cached generation")
     parser.add_argument("--shard_idx", type=int, default=0, help="Shard index (0-indexed)")
+    parser.add_argument("--merge_shards", action="store_true", help="Merge cached shard JSONL files and evaluate tables without loading model")
     parser.add_argument("--output_dir", type=str, default="runs")
     args = parser.parse_args()
+
+    if args.merge_shards:
+        merge_and_evaluate_shards(
+            output_dir=args.output_dir,
+            calibrated_tau_file=args.calibrated_tau_file,
+            primary_target_rate=args.primary_rate,
+            target_rates=[0.20, 0.40, 0.60],
+            score_type=args.score_type,
+            entropy_unit=args.unit,
+            model_name=args.model
+        )
+        sys.exit(0)
 
     run_full_pipeline_experiment(
         model_name=args.model,

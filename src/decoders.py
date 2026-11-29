@@ -65,8 +65,7 @@ class DecoderEngine:
         gen_kwargs = {
             "max_new_tokens": max_new_tokens,
             "return_dict_in_generate": True,
-            "output_logits": True,    # Raw unnormalized forward pass logits
-            "output_scores": True,    # Decoder-processed scores
+            "output_scores": True,    # Decoder-processed scores for adjusted entropy analysis
             "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
         }
 

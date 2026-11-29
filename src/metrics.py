@@ -326,3 +326,49 @@ def compute_prr(
     if scale_100:
         prr = prr * 100.0
     return float(prr)
+
+
+def paired_bootstrap_test(
+    scores_a: List[float],
+    scores_b: List[float],
+    num_bootstraps: int = 1000,
+    ci: float = 0.95,
+    seed: int = 42
+) -> Dict[str, Any]:
+    """
+    Computes paired bootstrap mean difference (scores_a - scores_b),
+    its 95% bootstrap confidence interval, standard error, and two-sided empirical p-value.
+    Used for pre-registered ARR hypothesis testing (RQ1b and RQ1c).
+    """
+    a = np.array(scores_a, dtype=float)
+    b = np.array(scores_b, dtype=float)
+    diff = a - b
+    n = len(diff)
+    if n == 0:
+        return {"mean_diff": 0.0, "ci_lower": 0.0, "ci_upper": 0.0, "se": 0.0, "p_value": 1.0}
+
+    mean_diff = float(np.mean(diff))
+    rng = np.random.RandomState(seed)
+    boot_means = []
+    for _ in range(num_bootstraps):
+        resample = rng.choice(diff, size=n, replace=True)
+        boot_means.append(float(np.mean(resample)))
+
+    alpha = (1.0 - ci) / 2.0
+    ci_lower = float(np.percentile(boot_means, alpha * 100.0))
+    ci_upper = float(np.percentile(boot_means, (1.0 - alpha) * 100.0))
+    se = float(np.std(boot_means))
+
+    # Two-sided empirical p-value against null hypothesis H0: mean_diff == 0
+    p_pos = float(np.mean(np.array(boot_means) >= 0.0))
+    p_neg = float(np.mean(np.array(boot_means) <= 0.0))
+    p_value = min(1.0, 2.0 * min(p_pos, p_neg))
+
+    return {
+        "mean_diff": round(mean_diff, 4),
+        "ci_lower": round(ci_lower, 4),
+        "ci_upper": round(ci_upper, 4),
+        "se": round(se, 4),
+        "p_value": round(p_value, 4)
+    }
+
