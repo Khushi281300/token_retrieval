@@ -1,17 +1,22 @@
 {
-  "project": "Decoders, Tokenizer Fragmentation, and Uncertainty-Triggered RAG",
+  "project": "Multi-Decoder Uncertainty-Triggered RAG",
   "version": "1.0.0",
   "target_venue": "ARR (4 Jan 2027)",
+  "research_questions": {
+    "RQ1a": "Does the draft decoding method alter calibrated uncertainty thresholds and trigger rates under fixed thresholds?",
+    "RQ1b": "Does draft decoding change downstream answer quality (F1, EM) when retrieval rates are matched (20%, 40%, 60%)?",
+    "RQ1c": "Does post-retrieval decoding introduce a verbatim context copy penalty under contrastive search?"
+  },
   "environment": {
     "python": "3.10",
     "cuda": "12.1",
     "torch": "2.2.0+",
     "transformers": ">=4.38.0"
   },
-  "models": {
-    "topic_1_core": "allenai/OLMo-2-1124-7B-Instruct",
-    "topic_2_indic": "Qwen/Qwen2.5-7B-Instruct",
-    "local_smoke_test": "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+  "model": {
+    "name": "allenai/OLMo-2-1124-7B-Instruct",
+    "torch_dtype": "bfloat16",
+    "device_map": "auto"
   },
   "decoders": {
     "greedy": {
@@ -43,8 +48,8 @@
     }
   },
   "draft_scoring": {
-    "score_type": "raw",
-    "alternatives": ["raw", "decoder_adjusted"],
+    "primary_score_type": "raw",
+    "control_score_type": "decoder_adjusted",
     "max_draft_tokens": 64,
     "cut_draft_at": "first_newline_or_eos",
     "teacher_forcing": true
@@ -59,20 +64,6 @@
     "target_retrieval_rates": [0.20, 0.40, 0.60],
     "primary_target_rate": 0.40
   },
-  "topic_2_aggregation_schemes": {
-    "token_level": {
-      "description": "Token-level mean negative log-likelihood (baseline)"
-    },
-    "word_level": {
-      "description": "Word-level sum of token log-probs aggregated per semantic word unit"
-    },
-    "grapheme_normalized": {
-      "description": "Bits per extended grapheme cluster (-sum logp / ln(2) / n_graphemes)"
-    },
-    "byte_normalized": {
-      "description": "Bits per UTF-8 byte (-sum logp / ln(2) / n_bytes)"
-    }
-  },
   "retrieval": {
     "method": "bm25",
     "top_k": 3,
@@ -80,31 +71,23 @@
     "distractor_corpus_size": 2600
   },
   "data": {
+    "dataset": "mandarjoshi/trivia_qa",
+    "config": "rc.nocontext",
     "dev_split": {
-      "dataset": "mandarjoshi/trivia_qa",
-      "config": "rc.nocontext",
-      "split": "validation",
       "sample_size": 500,
-      "seed": 42
+      "seed": 42,
+      "purpose": "threshold_calibration"
     },
     "test_split": {
-      "dataset": "mandarjoshi/trivia_qa",
-      "config": "rc.nocontext",
-      "split": "validation",
       "sample_size": 1000,
       "seed": 2026,
-      "evaluated_strictly_once": true
+      "purpose": "pre_registered_single_evaluation"
     }
   },
   "statistical_testing": {
     "equivalence_margin_f1": 0.025,
     "equivalence_margin_copy_rate": -0.05,
     "bootstrap_resamples": 1000,
-    "confidence_level": 0.95,
-    "hypothesis_tests": [
-      "H1: |Delta F1(decoder, greedy)| <= 0.025 (Dev-calibrated thresholds)",
-      "H2: |Delta F1(decoder, greedy)| <= 0.025 (Matched 40% retrieval rate)",
-      "H3: Delta CopyRate_3(contrastive, greedy) < -0.05 (Post-retrieval copy penalty)"
-    ]
+    "confidence_level": 0.95
   }
 }
