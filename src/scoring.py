@@ -94,13 +94,13 @@ def score_tokens(
     (Greedy, Beam Search, Contrastive Search, and Nucleus Sampling).
     """
     # Tokenize prompt alone to get exact prefix boundary
-    prompt_enc = tokenizer(prompt_text, return_tensors="pt")
+    prompt_enc = tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=2048)
     prompt_ids = prompt_enc["input_ids"].to(device)
     prompt_len = prompt_ids.shape[1]
 
     # Combine prompt + draft
     full_text = prompt_text + draft_text
-    full_enc = tokenizer(full_text, return_tensors="pt")
+    full_enc = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=2048 + 256)
     full_ids = full_enc["input_ids"].to(device)
     full_len = full_ids.shape[1]
 

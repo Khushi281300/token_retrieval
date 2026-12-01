@@ -43,7 +43,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.decoders import DecoderEngine
 from src.retriever import LocalBM25Retriever
 from src.pipeline import RAGPipeline
-from src.data_loader import load_trivia_qa, check_recall_at_k
+from src.data_loader import load_trivia_qa, check_recall_at_k, extract_relevant_passage_window
 from src.scoring import score_tokens, cut_draft_at_first_newline_or_eos, compute_distinct_n
 from src.metrics import (
     compute_f1,
@@ -510,22 +510,27 @@ def merge_and_evaluate_shards(
     all_test_records = list(all_records_map.values())
     print(f"[MERGE SHARDS] Total unique test questions merged: {len(all_test_records)}")
 
-    # Load calibration
+    # Load calibration (prefer output_dir/dev_calibration_latest.json, fallback to configs/dev_calibrated_taus.json)
     if not calibrated_tau_file:
-        calibrated_tau_file = os.path.join("configs", "dev_calibrated_taus.json")
+        latest_in_dir = os.path.join(output_dir, "dev_calibration_latest.json")
+        if os.path.exists(latest_in_dir):
+            calibrated_tau_file = latest_in_dir
+        else:
+            calibrated_tau_file = os.path.join("configs", "dev_calibrated_taus.json")
 
     with open(calibrated_tau_file, "r", encoding="utf-8") as f_tau:
         saved_calib = json.load(f_tau)
 
+    raw_taus = saved_calib.get("calibrated_taus") or saved_calib.get("dev_calibration")
     calibrated_taus = {}
-    for dec, r_dict in saved_calib["calibrated_taus"].items():
+    for dec, r_dict in raw_taus.items():
         calibrated_taus[dec] = {}
         for r_str, ci in r_dict.items():
             calibrated_taus[dec][float(r_str)] = ci
 
     fixed_tau_greedy = saved_calib.get("fixed_tau_greedy", calibrated_taus["greedy"][primary_target_rate]["tau"])
-    kappa_results = saved_calib.get("cohen_kappa_vs_greedy", {})
-    teacher_forced_results = saved_calib.get("teacher_forced_control", {})
+    kappa_results = saved_calib.get("cohen_kappa_vs_greedy") or saved_calib.get("dev_cohen_kappa_vs_greedy", {})
+    teacher_forced_results = saved_calib.get("teacher_forced_control") or saved_calib.get("dev_teacher_forced_control", {})
 
     decoders_config = [
         {"name": "greedy", "seeds": [None], "kwargs": {}},
@@ -590,6 +595,7 @@ def run_full_pipeline_experiment(
     print("=" * 80)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    compute_dtype = torch.float16 if device == "cuda" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -598,7 +604,6 @@ def run_full_pipeline_experiment(
     if load_in_4bit:
         try:
             from transformers import BitsAndBytesConfig
-            compute_dtype = torch.float16 if device == "cuda" else torch.float32
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_compute_dtype=compute_dtype,
@@ -608,9 +613,9 @@ def run_full_pipeline_experiment(
             print(f"Configured 4-bit quantization with BitsAndBytesConfig (compute_dtype={compute_dtype} [native Turing FP16]).")
         except Exception as e:
             print(f"Warning: BitsAndBytesConfig setup failed ({e}). Loading in standard FP16.")
-            model_kwargs["torch_dtype"] = torch.float16 if device == "cuda" else torch.float32
+            model_kwargs["torch_dtype"] = compute_dtype
     else:
-        model_kwargs["torch_dtype"] = torch.float16 if device == "cuda" else torch.float32
+        model_kwargs["torch_dtype"] = compute_dtype
 
     print(f"Loading model weights for {model_name}...")
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
@@ -661,8 +666,11 @@ def run_full_pipeline_experiment(
     # PHASE 1: DEV CALIBRATION & CONTROLS
     # =========================================================================
     if calibrated_tau_file is None and skip_dev:
+        latest_in_dir = os.path.join(output_dir, "dev_calibration_latest.json")
         default_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "dev_calibrated_taus.json"))
-        if os.path.exists(default_cfg):
+        if os.path.exists(latest_in_dir):
+            calibrated_tau_file = latest_in_dir
+        elif os.path.exists(default_cfg):
             calibrated_tau_file = default_cfg
 
     if calibrated_tau_file and os.path.exists(calibrated_tau_file):
@@ -670,15 +678,16 @@ def run_full_pipeline_experiment(
         with open(calibrated_tau_file, "r", encoding="utf-8") as f_tau:
             saved_calib = json.load(f_tau)
 
+        raw_taus = saved_calib.get("calibrated_taus") or saved_calib.get("dev_calibration")
         calibrated_taus = {}
-        for dec, r_dict in saved_calib["calibrated_taus"].items():
+        for dec, r_dict in raw_taus.items():
             calibrated_taus[dec] = {}
             for r_str, ci in r_dict.items():
                 calibrated_taus[dec][float(r_str)] = ci
 
         fixed_tau_greedy = saved_calib.get("fixed_tau_greedy", calibrated_taus["greedy"][primary_target_rate]["tau"])
-        kappa_results = saved_calib.get("cohen_kappa_vs_greedy", {})
-        teacher_forced_results = saved_calib.get("teacher_forced_control", {})
+        kappa_results = saved_calib.get("cohen_kappa_vs_greedy") or saved_calib.get("dev_cohen_kappa_vs_greedy", {})
+        teacher_forced_results = saved_calib.get("teacher_forced_control") or saved_calib.get("dev_teacher_forced_control", {})
 
         print(f"--> Loaded Fixed Reference Threshold: tau_fixed = {fixed_tau_greedy:.4f}")
         print("\n--- LOADED DEV CALIBRATION SUMMARY ---")
@@ -763,6 +772,28 @@ def run_full_pipeline_experiment(
             }
             print(f"  * Under {dec_name:<20} scoring: Mean Max-Entropy = {np.mean(entropies):.4f}, Trigger Rate under Greedy tau = {teacher_forced_results[dec_name]['retrieval_rate_under_greedy_tau']:.1%}")
 
+        # Save dev calibration immediately so downstream --skip_dev and --merge_shards can reuse it
+        latest_calib_file = os.path.join(output_dir, "dev_calibration_latest.json")
+        with open(latest_calib_file, "w", encoding="utf-8") as f_cal:
+            json.dump({
+                "metadata": {
+                    "timestamp": timestamp,
+                    "git_commit_hash": commit_hash,
+                    "model_name": model_name,
+                    "compute_dtype": str(compute_dtype),
+                    "score_type": score_type,
+                    "entropy_unit": entropy_unit,
+                    "num_dev": len(dev_set),
+                    "primary_target_rate": primary_target_rate,
+                    "evaluated_rates": target_rates
+                },
+                "calibrated_taus": calibrated_taus,
+                "fixed_tau_greedy": fixed_tau_greedy,
+                "cohen_kappa_vs_greedy": kappa_results,
+                "teacher_forced_control": teacher_forced_results
+            }, f_cal, indent=2)
+        print(f"\n[SAVED] Phase 1 Dev thresholds persisted to: {latest_calib_file}")
+
     if run_dev_only:
         print("\n" + "=" * 80)
         print(f"DEV EVALUATION PASS ({len(dev_set)} questions) - Baseline Metrics & Margin Estimation")
@@ -825,6 +856,9 @@ def run_full_pipeline_experiment(
             )
             dev_oracle.append(r_oracle)
 
+            if device == "cuda" and (q_idx + 1) % 25 == 0:
+                torch.cuda.empty_cache()
+
         f1_no = np.array([r["f1"] for r in dev_no_ret])
         f1_always = np.array([r["f1"] for r in dev_always_ret])
         em_no = np.array([r["em"] for r in dev_no_ret])
@@ -879,25 +913,33 @@ def run_full_pipeline_experiment(
             print(f"{dec_n:<22} | {st['mean_draft_len']:<12.1f} | {st['distinct_1']:<12.4f} | {st['distinct_2']:<12.4f} | {st['distinct_3']:.4f}")
 
         # Save full dev calibration summary
+        dev_summary_payload = {
+            "metadata": {
+                "timestamp": timestamp,
+                "git_commit_hash": commit_hash,
+                "model_name": model_name,
+                "compute_dtype": str(compute_dtype),
+                "score_type": score_type,
+                "entropy_unit": entropy_unit,
+                "num_dev": len(dev_set),
+                "num_dev_questions": len(dev_set),
+                "num_corpus_passages": len(corpus)
+            },
+            "calibrated_taus": calibrated_taus,
+            "dev_calibration": calibrated_taus,
+            "fixed_tau_greedy": fixed_tau_greedy,
+            "cohen_kappa_vs_greedy": kappa_results,
+            "dev_cohen_kappa_vs_greedy": kappa_results,
+            "teacher_forced_control": teacher_forced_results,
+            "dev_teacher_forced_control": teacher_forced_results,
+            "dev_decoder_stats": dev_decoder_stats,
+            "dev_baselines": dev_baselines
+        }
         dev_summary_file = os.path.join(output_dir, f"dev_calibration_summary_{timestamp}.json")
         with open(dev_summary_file, "w", encoding="utf-8") as f_dev:
-            json.dump({
-                "metadata": {
-                    "timestamp": timestamp,
-                    "git_commit_hash": commit_hash,
-                    "model_name": model_name,
-                    "compute_dtype": str(compute_dtype),
-                    "score_type": score_type,
-                    "entropy_unit": entropy_unit,
-                    "num_dev_questions": len(dev_set),
-                    "num_corpus_passages": len(corpus)
-                },
-                "dev_calibration": calibrated_taus,
-                "dev_cohen_kappa_vs_greedy": kappa_results,
-                "dev_teacher_forced_control": teacher_forced_results,
-                "dev_decoder_stats": dev_decoder_stats,
-                "dev_baselines": dev_baselines
-            }, f_dev, indent=2)
+            json.dump(dev_summary_payload, f_dev, indent=2)
+        with open(os.path.join(output_dir, "dev_calibration_latest.json"), "w", encoding="utf-8") as f_lat:
+            json.dump(dev_summary_payload, f_lat, indent=2)
 
         print(f"\n[SUCCESS] Full Dev calibration and baseline summary saved to: {dev_summary_file}")
         print("[INFO] --run_dev_only completed. All dev statistics and margins are documented.\n")
@@ -943,7 +985,11 @@ def run_full_pipeline_experiment(
 
         # 1. Retrieve top-3 passages once using question alone
         retrieved_passages = retriever.retrieve(query=q["question"], top_k=3)
-        retrieved_text = "\n".join([p["text"] for p in retrieved_passages])
+        # Window each Wikipedia passage using question terms ONLY (no answer leakage, avoids attention OOM)
+        retrieved_text = "\n".join([
+            extract_relevant_passage_window(p["text"], [q["question"]], max_chars=1500)
+            for p in retrieved_passages
+        ])
         recall_3 = check_recall_at_k(retrieved_passages, q["answers"], k=3)
 
         # 2. Generate ONE greedy answer conditioned on retrieved context
@@ -974,7 +1020,7 @@ def run_full_pipeline_experiment(
         copy_rate_con = compute_copy_rate(final_ans_con, retrieved_text, n=3)
 
         # 4. Generate ONE oracle answer (gold context)
-        oracle_ctx = q.get("gold_passage", "")
+        oracle_ctx = extract_relevant_passage_window(q.get("gold_passage", ""), q["answers"], max_chars=1800)
         oracle_prompt = f"Context:\n{oracle_ctx}\n\nQuestion: {q['question']}\nAnswer:"
         oracle_res = decoder_engine.generate(
             prompt=oracle_prompt,
@@ -1042,8 +1088,17 @@ def run_full_pipeline_experiment(
         f_chk_out.flush()
         all_test_records.append(q_record)
 
+        if device == "cuda" and (q_idx + 1) % 25 == 0:
+            torch.cuda.empty_cache()
+
     f_chk_out.close()
-    print(f"\n[DONE] Cached all {len(all_test_records)} test questions.")
+    print(f"\n[DONE] Cached all {len(all_test_records)} test questions to: {checkpoint_file}")
+
+    if num_shards > 1:
+        print(f"[SHARD {shard_idx + 1}/{num_shards} COMPLETE] Skipping partial table computation.")
+        print(f"Run with --merge_shards --output_dir {output_dir} once all shards finish to produce full tables.")
+        f_jsonl.close()
+        return
 
     # =========================================================================
     # OFFLINE SCIENTIFIC TABLE COMPUTATION & BOOTSTRAP HYPOTHESIS TESTING

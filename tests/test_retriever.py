@@ -3,7 +3,7 @@ Unit tests for BM25 retriever and Recall@k.
 """
 
 from src.retriever import LocalBM25Retriever
-from src.data_loader import check_recall_at_k
+from src.data_loader import check_recall_at_k, extract_relevant_passage_window
 
 
 def test_bm25_retriever():
@@ -35,3 +35,19 @@ def test_recall_at_k():
 
     # No match
     assert check_recall_at_k(passages, gold_aliases=["Madrid"], k=2) is False
+
+
+def test_extract_relevant_passage_window():
+    filler_prefix = "filler text " * 200
+    target_snippet = "Marie Curie discovered polonium and radium in Paris."
+    filler_suffix = "more unrelated history " * 200
+    long_article = filler_prefix + target_snippet + filler_suffix
+
+    window = extract_relevant_passage_window(long_article, ["polonium", "radium"], max_chars=400)
+    assert len(window) <= 400
+    assert "polonium" in window and "Marie Curie" in window
+
+    # Fallback to beginning if no term matches
+    fallback_window = extract_relevant_passage_window(long_article, ["nonexistentkeyword"], max_chars=200)
+    assert len(fallback_window) <= 200
+    assert fallback_window.startswith("filler text")

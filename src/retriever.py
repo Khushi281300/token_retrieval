@@ -6,6 +6,7 @@ Retriever modules supporting:
 
 import math
 import re
+from collections import Counter
 from typing import List, Dict, Any, Optional
 
 
@@ -26,18 +27,25 @@ class LocalBM25Retriever(BaseRetriever):
     def __init__(self, corpus: List[Dict[str, str]], k1: float = 1.5, b: float = 0.75):
         """
         corpus: list of dicts with keys 'id' and 'text'.
+        Pre-tokenizes corpus term frequencies once for fast repeated retrieval.
         """
         self.corpus = corpus
         self.k1 = k1
         self.b = b
-        self.doc_len = [len(tokenize(doc["text"])) for doc in corpus]
-        self.avg_doc_len = sum(self.doc_len) / max(1, len(corpus))
-        self.df = {}
+        self.doc_tf: List[Counter] = []
+        self.doc_len: List[int] = []
+        self.df: Dict[str, int] = {}
+
         for doc in corpus:
-            unique_terms = set(tokenize(doc["text"]))
-            for term in unique_terms:
+            tokens = tokenize(doc["text"])
+            tf_counts = Counter(tokens)
+            self.doc_tf.append(tf_counts)
+            self.doc_len.append(len(tokens))
+            for term in tf_counts.keys():
                 self.df[term] = self.df.get(term, 0) + 1
+
         self.num_docs = len(corpus)
+        self.avg_doc_len = sum(self.doc_len) / max(1, self.num_docs)
 
     def _idf(self, term: str) -> float:
         n_q = self.df.get(term, 0)
@@ -47,15 +55,13 @@ class LocalBM25Retriever(BaseRetriever):
         q_terms = tokenize(query)
         scores = []
 
-        for idx, doc in enumerate(self.corpus):
-            doc_terms = tokenize(doc["text"])
+        for idx in range(self.num_docs):
+            tf_map = self.doc_tf[idx]
             score = 0.0
             doc_len = self.doc_len[idx]
 
             for term in q_terms:
-                if term not in self.df:
-                    continue
-                tf = doc_terms.count(term)
+                tf = tf_map.get(term, 0)
                 if tf == 0:
                     continue
                 idf = self._idf(term)

@@ -36,6 +36,60 @@ def normalize_answer(s: str) -> str:
     return white_space_fix(remove_articles(remove_punc(lower(s))))
 
 
+def extract_relevant_passage_window(
+    text: str,
+    query_terms: Optional[List[str]] = None,
+    max_chars: int = 1500
+) -> str:
+    """
+    Extracts a concise ~max_chars window from long Wikipedia entity pages.
+    If query_terms are provided, centers the window around the first meaningful
+    keyword match (length >= 4) so retrieved context fits safely within T4 VRAM
+    without triggering quadratic attention OOMs.
+    """
+    if not text or len(text) <= max_chars:
+        return text or ""
+
+    anchor_idx = -1
+    if query_terms:
+        text_lower = text.lower()
+        # Extract meaningful non-stopword terms (len >= 4) from strings
+        candidate_terms = []
+        for qt in query_terms:
+            if not qt:
+                continue
+            words = re.findall(r"\w+", qt.lower())
+            # Prefer full phrase first if multi-word alias, then longer words
+            if len(qt.strip()) >= 4 and len(words) > 1:
+                candidate_terms.append(qt.strip().lower())
+            candidate_terms.extend([w for w in words if len(w) >= 4])
+
+        # Sort longer/more specific terms first
+        for term in sorted(set(candidate_terms), key=len, reverse=True):
+            idx = text_lower.find(term)
+            if idx != -1:
+                anchor_idx = idx
+                break
+
+    if anchor_idx == -1:
+        start = 0
+    else:
+        start = max(0, anchor_idx - max_chars // 3)
+        if start > 0:
+            # Snap forward to next whitespace so we don't slice mid-word
+            ws = text.find(" ", start)
+            if ws != -1 and ws - start < 50:
+                start = ws + 1
+
+    end = min(len(text), start + max_chars)
+    if end < len(text):
+        ws_end = text.rfind(" ", start, end)
+        if ws_end != -1 and end - ws_end < 50:
+            end = ws_end
+
+    return text[start:end].strip()
+
+
 def check_recall_at_k(
     retrieved_passages: List[Dict[str, Any]],
     gold_aliases: List[str],
@@ -144,13 +198,13 @@ def load_trivia_qa(
             norm_ctx = normalize_answer(wc["text"])
             for alias in gold_aliases:
                 if normalize_answer(alias) in norm_ctx:
-                    gold_passage = wc["text"]
+                    gold_passage = extract_relevant_passage_window(wc["text"], gold_aliases, max_chars=1800)
                     break
             if gold_passage:
                 break
 
         if not gold_passage and wiki_contexts:
-            gold_passage = wiki_contexts[0]["text"]
+            gold_passage = extract_relevant_passage_window(wiki_contexts[0]["text"], [question_text], max_chars=1800)
 
         raw_items.append({
             "id": q_id,

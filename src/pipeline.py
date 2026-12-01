@@ -14,7 +14,7 @@ import numpy as np
 
 from src.decoders import DecoderEngine
 from src.retriever import BaseRetriever
-from src.data_loader import check_recall_at_k
+from src.data_loader import check_recall_at_k, extract_relevant_passage_window
 from src.metrics import (
     trigger_min_prob,
     trigger_max_entropy,
@@ -105,14 +105,18 @@ class RAGPipeline:
         # Step 3: Retrieval if triggered
         if retrieval_fired:
             if oracle_context:
-                retrieved_text = oracle_context
-                retrieved_passages = [{"id": "oracle_gold", "text": oracle_context}]
+                retrieved_text = extract_relevant_passage_window(oracle_context, ground_truths, max_chars=1800)
+                retrieved_passages = [{"id": "oracle_gold", "text": retrieved_text}]
                 recall_at_3 = True
             elif self.retriever is not None:
                 # Main run uses question alone to avoid retriever confounding across decoders
                 query = question if query_mode == "question" else f"{question} {draft_res['generated_text']}"
                 retrieved_passages = self.retriever.retrieve(query=query, top_k=3)
-                retrieved_text = "\n".join([p["text"] for p in retrieved_passages])
+                # Window retrieved Wikipedia passages using question terms ONLY (no answer leakage)
+                retrieved_text = "\n".join([
+                    extract_relevant_passage_window(p["text"], [question], max_chars=1500)
+                    for p in retrieved_passages
+                ])
                 recall_at_3 = check_recall_at_k(retrieved_passages, ground_truths, k=3)
 
             # Step 4: Write answer conditioned on context

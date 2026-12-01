@@ -46,7 +46,8 @@ class DecoderEngine:
         temperature: float = 0.7,
         top_p: float = 0.9,
         num_beams: int = 5,
-        cut_draft: bool = True
+        cut_draft: bool = True,
+        max_input_tokens: int = 2048
     ) -> Dict[str, Any]:
         """
         Executes text generation under the specified decoder configuration.
@@ -58,9 +59,16 @@ class DecoderEngine:
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(seed)
 
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
+        inputs = self.tokenizer(
+            prompt,
+            return_tensors="pt",
+            truncation=True,
+            max_length=max_input_tokens
+        ).to(self.device)
         input_ids = inputs["input_ids"]
         prompt_len = input_ids.shape[1]
+        # Ensure scoring uses exact truncated prompt text if prompt exceeded max_input_tokens
+        truncated_prompt = self.tokenizer.decode(input_ids[0], skip_special_tokens=True)
 
         gen_kwargs = {
             "max_new_tokens": max_new_tokens,
@@ -135,7 +143,7 @@ class DecoderEngine:
         scored = score_tokens(
             model=self.model,
             tokenizer=self.tokenizer,
-            prompt_text=prompt,
+            prompt_text=truncated_prompt,
             draft_text=effective_text,
             device=self.device,
             compute_nucleus_adjusted=compute_nucleus,
