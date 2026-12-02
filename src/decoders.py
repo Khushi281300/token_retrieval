@@ -8,11 +8,14 @@ Multi-decoder generation engine supporting:
 Extracts both raw logits and decoder-processed scores for every generated token.
 """
 
+import os
 import math
 from typing import Dict, Any, List, Optional
 import torch
 import torch.nn.functional as F
 from transformers import PreTrainedModel, PreTrainedTokenizer
+
+CONTRASTIVE_HUB_REVISION = "019080750e8c34fa14f37a29818d566f3e805f08"  # Verified working Hub SHA on transformers 5.x
 
 from src.metrics import (
     compute_entropy_from_logits,
@@ -99,36 +102,36 @@ class DecoderEngine:
             })
 
         elif decoder_type == "contrastive_search":
-            gen_kwargs.update({
-                "penalty_alpha": penalty_alpha,
-                "top_k": top_k,
-                "custom_generate": "transformers-community/contrastive-search",
-                "trust_remote_code": True
-            })
-
+            contrastive_impl = os.environ.get("CONTRASTIVE_IMPL", "hub").strip().lower()
+            if contrastive_impl not in ("hub", "local"):
+                raise ValueError(f"Unsupported CONTRASTIVE_IMPL='{contrastive_impl}'. Must be 'hub' or 'local'.")
+            if contrastive_impl == "hub":
+                gen_kwargs.update({
+                    "penalty_alpha": penalty_alpha,
+                    "top_k": top_k,
+                    "custom_generate": "transformers-community/contrastive-search",
+                    "trust_remote_code": True
+                })
         else:
+            contrastive_impl = None
             raise ValueError(f"Unsupported decoder_type: '{decoder_type}'")
 
-        contrastive_backend = None
+        if decoder_type != "contrastive_search":
+            contrastive_impl = None
+
         with torch.no_grad():
-            if decoder_type == "contrastive_search":
-                try:
-                    outputs = self.model.generate(**inputs, **gen_kwargs)
-                    contrastive_backend = "hub"
-                except Exception as e:
-                    # Fallback to local offline implementation if remote custom_generate cannot be fetched
-                    print(f"[WARNING] Remote contrastive_search failed ({type(e).__name__}: {e}); falling back to local contrastive_search_generate.")
-                    contrastive_backend = "local_fallback"
-                    outputs = contrastive_search_generate(
-                        model=self.model,
-                        input_ids=input_ids,
-                        max_new_tokens=max_new_tokens,
-                        penalty_alpha=penalty_alpha,
-                        top_k=top_k,
-                        pad_token_id=self.tokenizer.pad_token_id,
-                        eos_token_id=self.tokenizer.eos_token_id
-                    )
+            if decoder_type == "contrastive_search" and contrastive_impl == "local":
+                outputs = contrastive_search_generate(
+                    model=self.model,
+                    input_ids=input_ids,
+                    max_new_tokens=max_new_tokens,
+                    penalty_alpha=penalty_alpha,
+                    top_k=top_k,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    eos_token_id=self.tokenizer.eos_token_id
+                )
             else:
+                # Strict execution: no silent try/except fallback so Hub failures abort loudly instead of mixing backends.
                 outputs = self.model.generate(**inputs, **gen_kwargs)
 
         generated_sequence = outputs.sequences[0]
@@ -199,6 +202,6 @@ class DecoderEngine:
             "distinct_3": scored["distinct_3"],
             "contrastive_alpha": penalty_alpha if decoder_type == "contrastive_search" else None,
             "contrastive_k": top_k if decoder_type == "contrastive_search" else None,
-            "contrastive_backend": contrastive_backend
+            "contrastive_impl": contrastive_impl
         }
 

@@ -103,3 +103,18 @@
 - **Copy Rate Reduction Criterion (RQ1c):** Contrastive Search answer decoder must exhibit a statistically significant reduction in 3-gram context copy rate ($\Delta \text{CopyRate}_3 < -0.05$) relative to Greedy answer decoder.
 - **Protocol Status:** MARGINS FROZEN BEFORE TEST SET EVALUATION. Test set ($N=1,000$) to be executed strictly once.
 
+---
+
+## 9. Protocol Amendments & Defect Remediation Log
+
+1. **Defect Identification in Initial 4-Bit Test Run (`2026-12-01`):**
+   - During the 1,000-question test evaluation at `7bf6eae` (`transformers 5.24.1`), the pinned `transformers-community/contrastive-search` revision (`ca11c72`) failed on `transformers 5.20.2`/`5.24.1` (`ValueError: Invalid cache_implementation (dynamic_full)`) and silently fell back to `src/contrastive.py`.
+   - `src/contrastive.py` shared a single mutable `DynamicCache` across `top_k=4` candidates, corrupting KV states and collapsing Contrastive Search outputs into repeated `<` tokens (`1000/1000` drafts, `997/1000` answers).
+   - **Impact:** All Contrastive Search rows (Tables 1 & 2) and all of Table 3 in `full_experiment_20261201_192548.json`, as well as the prior Contrastive threshold in `configs/dev_calibrated_taus.json`, are marked **invalid** and excluded. Greedy, Beam Search, Nucleus Sampling, and Baselines were unaffected.
+
+2. **Remediation & Deviation Approval (`aa085ac`+):**
+   - **Contrastive Hub Implementation:** Removed the broken `ca11c72` pin and removed the silent `try/except` fallback in `src/decoders.py` (default `CONTRASTIVE_IMPL="hub"`, verified working against Hub SHA `019080750e8c34fa14f37a29818d566f3e805f08` on `transformers 5.6.2` and `5.20.2`/`5.24.1`).
+   - **Local Fallback Fix:** Fixed `src/contrastive.py` (`copy.deepcopy(past_key_values)` per candidate) and verified bit-identical generation to the Hub implementation; local mode is now strictly opt-in (`CONTRASTIVE_IMPL=local`) and logged per record (`contrastive_impl`).
+   - **Environment Pinning:** Pinned `transformers==5.20.2` in `requirements.txt` and notebooks.
+   - **Authorized Re-Execution:** Dev thresholds for Contrastive Search must be re-calibrated (`--run_dev_only`) and the 1,000-question Test set re-run once cleanly under this amended specification.
+

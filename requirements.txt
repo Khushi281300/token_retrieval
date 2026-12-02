@@ -1,0 +1,8 @@
+transformers==5.20.2
+datasets>=2.18.0
+accelerate>=0.28.0
+bitsandbytes>=0.43.0
+scikit-learn>=1.4.0
+scipy>=1.12.0
+rank_bm25>=0.2.2
+pytest>=8.0.0

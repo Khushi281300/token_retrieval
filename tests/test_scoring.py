@@ -73,3 +73,34 @@ def test_contrastive_search_does_not_mutate_cache():
     assert out.sequences.shape[1] == 6
     # Step 0 candidates see seq_len 4 (3+1), advance sees 4; Step 1 candidates see 5 (4+1), advance sees 5
     assert max(observed_lens) == 6
+
+
+def test_decoder_engine_no_silent_fallback_and_git_hash_fallback(monkeypatch, tmp_path):
+    import os
+    import pytest
+    import torch
+    from unittest.mock import MagicMock
+    from src.decoders import DecoderEngine
+    from scripts.run_experiments import get_git_commit_hash
+
+    # 1. Verify get_git_commit_hash reads .git/HEAD cleanly without git binary
+    fake_repo = tmp_path / "repo"
+    (fake_repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (fake_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (fake_repo / ".git" / "refs" / "heads" / "main").write_text("abc1234deadbeef\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", "")
+    assert get_git_commit_hash(repo_root=str(fake_repo)) == "abc1234deadbeef"
+
+    # 2. Verify DecoderEngine fails loudly when CONTRASTIVE_IMPL=hub raises (no silent fallback)
+    from transformers import BatchEncoding
+    monkeypatch.setenv("CONTRASTIVE_IMPL", "hub")
+    tok = MagicMock()
+    tok.pad_token_id = 0
+    tok.eos_token_id = 1
+    tok.return_value = BatchEncoding({"input_ids": torch.tensor([[2, 3]])})
+    tok.decode.return_value = "test"
+    model = MagicMock()
+    model.generate.side_effect = ValueError("Simulated Hub failure")
+    engine = DecoderEngine(model=model, tokenizer=tok, device="cpu")
+    with pytest.raises(ValueError, match="Simulated Hub failure"):
+        engine.generate("Question: hi", decoder_type="contrastive_search")

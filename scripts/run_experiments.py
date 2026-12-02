@@ -55,14 +55,43 @@ from src.metrics import (
 )
 
 
-def get_git_commit_hash() -> str:
-    """Retrieves the current git commit hash for experimental provenance."""
+def get_git_commit_hash(repo_root: Optional[str] = None) -> str:
+    """Retrieves the current git commit hash for experimental provenance (with .git/HEAD fallback)."""
+    root_dir = repo_root or os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     try:
         cmd = ["git", "rev-parse", "HEAD"]
-        output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        output = subprocess.check_output(cmd, cwd=root_dir, stderr=subprocess.DEVNULL)
         return output.decode("ascii").strip()
     except Exception:
-        return "unknown"
+        pass
+
+    # Pure-Python fallback when git binary is not on PATH
+    try:
+        git_dir = os.path.join(root_dir, ".git")
+        head_path = os.path.join(git_dir, "HEAD")
+        if os.path.exists(head_path):
+            with open(head_path, "r", encoding="utf-8") as f:
+                head_content = f.read().strip()
+            if head_content.startswith("ref: "):
+                ref_rel = head_content[5:].strip()
+                ref_path = os.path.join(git_dir, *ref_rel.split("/"))
+                if os.path.exists(ref_path):
+                    with open(ref_path, "r", encoding="utf-8") as rf:
+                        return rf.read().strip()
+                packed_refs = os.path.join(git_dir, "packed-refs")
+                if os.path.exists(packed_refs):
+                    with open(packed_refs, "r", encoding="utf-8") as pf:
+                        for line in pf:
+                            line = line.strip()
+                            if line and not line.startswith("#") and not line.startswith("^"):
+                                sha, ref_name = line.split(" ", 1)
+                                if ref_name == ref_rel:
+                                    return sha
+            elif len(head_content) >= 7:
+                return head_content
+    except Exception:
+        pass
+    return "unknown"
 
 
 def load_dataset_or_fail(
@@ -248,6 +277,7 @@ def evaluate_scientific_tables(
                     "distinct_3": d_info["distinct_3"],
                     "contrastive_alpha": d_info["contrastive_alpha"],
                     "contrastive_k": d_info["contrastive_k"],
+                    "contrastive_impl": d_info.get("contrastive_impl"),
                     "raw_max_entropy": d_info["raw_max_entropy"],
                     "raw_mean_entropy": d_info["raw_mean_entropy"],
                     "adjusted_max_entropy": d_info["adjusted_max_entropy"],
@@ -1061,6 +1091,7 @@ def run_full_pipeline_experiment(
                     "distinct_3": d_res.get("distinct_3", 1.0),
                     "contrastive_alpha": d_res.get("contrastive_alpha"),
                     "contrastive_k": d_res.get("contrastive_k"),
+                    "contrastive_impl": d_res.get("contrastive_impl"),
                     "f1_draft": d_f1,
                     "em_draft": d_em
                 })

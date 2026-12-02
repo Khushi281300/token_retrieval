@@ -63,6 +63,8 @@ def contrastive_search_generate(
 
             # Forward pass candidate token to get its hidden state without mutating past_key_values
             with torch.no_grad():
+                # Each candidate must see the SAME prefix cache. Modern transformers caches are
+                # updated in place, so pass a copy; otherwise candidates corrupt the shared cache.
                 cand_pkv = copy.deepcopy(past_key_values) if past_key_values is not None else None
                 cand_out = model(cand_id, past_key_values=cand_pkv, output_hidden_states=True)
                 cand_h = cand_out.hidden_states[-1][0, -1, :] # (hidden_dim)
