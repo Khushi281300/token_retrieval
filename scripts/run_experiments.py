@@ -1042,7 +1042,6 @@ def run_full_pipeline_experiment(
             for s in seeds:
                 d_res = decoder_engine.generate(
                     prompt=draft_prompt,
-                    decoder_type=dec_name,
                     max_new_tokens=max_draft_tokens,
                     seed=s,
                     cut_draft=True,

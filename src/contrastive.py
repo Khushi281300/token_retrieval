@@ -4,6 +4,7 @@ Implements Su et al. (2022):
 x_t = argmax_{v in TopK(P)} [ (1 - alpha) * P(v | x_<t) - alpha * max_{j < t} cos_sim(h_v, h_j) ]
 """
 
+import copy
 import torch
 import torch.nn.functional as F
 from typing import Dict, Any, List, Optional
@@ -60,9 +61,10 @@ def contrastive_search_generate(
             cand_id = top_k_ids[0, cand_idx].view(1, 1)
             cand_prob = top_k_probs[0, cand_idx].item()
 
-            # Forward pass candidate token to get its hidden state
+            # Forward pass candidate token to get its hidden state without mutating past_key_values
             with torch.no_grad():
-                cand_out = model(cand_id, past_key_values=past_key_values, output_hidden_states=True)
+                cand_pkv = copy.deepcopy(past_key_values) if past_key_values is not None else None
+                cand_out = model(cand_id, past_key_values=cand_pkv, output_hidden_states=True)
                 cand_h = cand_out.hidden_states[-1][0, -1, :] # (hidden_dim)
                 cand_h_norm = F.normalize(cand_h, p=2, dim=-1)
 

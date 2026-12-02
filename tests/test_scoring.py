@@ -29,3 +29,47 @@ def test_distinct_n():
 
     diverse_text = "The quick brown fox jumps over the lazy dog"
     assert compute_distinct_n(diverse_text, n=1) > 0.8
+
+
+def test_contrastive_search_does_not_mutate_cache():
+    import torch
+    from src.contrastive import contrastive_search_generate
+
+    class DummyMutableCache:
+        def __init__(self, seq_len):
+            self.seq_len = seq_len
+
+    class DummyOutput:
+        def __init__(self, logits, hidden_states, past_key_values):
+            self.logits = logits
+            self.hidden_states = hidden_states
+            self.past_key_values = past_key_values
+
+    class DummyModel:
+        def __call__(self, input_ids, past_key_values=None, output_hidden_states=True):
+            b, s = input_ids.shape
+            if past_key_values is None:
+                cache = DummyMutableCache(s)
+                logits = torch.zeros(b, s, 10)
+                logits[:, :, 2] = 5.0
+                logits[:, :, 3] = 4.0
+                hidden = (torch.randn(b, s, 8),)
+            else:
+                # Simulate DynamicCache in-place mutation across candidates
+                past_key_values.seq_len += s
+                observed_lens.append(past_key_values.seq_len)
+                cache = past_key_values
+                logits = torch.zeros(b, 1, 10)
+                logits[:, :, 2] = 5.0
+                logits[:, :, 3] = 4.0
+                hidden = (torch.randn(b, 1, 8),)
+            return DummyOutput(logits=logits, hidden_states=hidden, past_key_values=cache)
+
+    observed_lens = []
+    model = DummyModel()
+    prompt_ids = torch.tensor([[1, 4, 5]])
+    out = contrastive_search_generate(model, prompt_ids, max_new_tokens=3, penalty_alpha=0.6, top_k=4, eos_token_id=9)
+
+    assert out.sequences.shape[1] == 6
+    # Step 0 candidates see seq_len 4 (3+1), advance sees 4; Step 1 candidates see 5 (4+1), advance sees 5
+    assert max(observed_lens) == 6

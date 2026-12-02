@@ -103,19 +103,22 @@ class DecoderEngine:
                 "penalty_alpha": penalty_alpha,
                 "top_k": top_k,
                 "custom_generate": "transformers-community/contrastive-search",
-                "revision": "ca11c72",
                 "trust_remote_code": True
             })
 
         else:
             raise ValueError(f"Unsupported decoder_type: '{decoder_type}'")
 
+        contrastive_backend = None
         with torch.no_grad():
             if decoder_type == "contrastive_search":
                 try:
                     outputs = self.model.generate(**inputs, **gen_kwargs)
+                    contrastive_backend = "hub"
                 except Exception as e:
                     # Fallback to local offline implementation if remote custom_generate cannot be fetched
+                    print(f"[WARNING] Remote contrastive_search failed ({type(e).__name__}: {e}); falling back to local contrastive_search_generate.")
+                    contrastive_backend = "local_fallback"
                     outputs = contrastive_search_generate(
                         model=self.model,
                         input_ids=input_ids,
@@ -195,6 +198,7 @@ class DecoderEngine:
             "distinct_2": scored["distinct_2"],
             "distinct_3": scored["distinct_3"],
             "contrastive_alpha": penalty_alpha if decoder_type == "contrastive_search" else None,
-            "contrastive_k": top_k if decoder_type == "contrastive_search" else None
+            "contrastive_k": top_k if decoder_type == "contrastive_search" else None,
+            "contrastive_backend": contrastive_backend
         }
 
