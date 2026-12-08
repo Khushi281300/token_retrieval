@@ -1,0 +1,112 @@
+{
+  "metadata": {
+    "timestamp": "20261202_154352",
+    "git_commit_hash": "5ffc461bb6eb5b8043bfb04b6d82d0d1962b8d59",
+    "model_name": "allenai/OLMo-2-1124-7B-Instruct",
+    "compute_dtype": "torch.float16",
+    "score_type": "raw",
+    "entropy_unit": "nats",
+    "num_dev": 500,
+    "primary_target_rate": 0.4,
+    "evaluated_rates": [
+      0.2,
+      0.4,
+      0.6
+    ]
+  },
+  "calibrated_taus": {
+    "greedy": {
+      "0.2": {
+        "tau": 3.6472,
+        "ci_lower": 3.2805,
+        "ci_upper": 4.0064
+      },
+      "0.4": {
+        "tau": 2.2122,
+        "ci_lower": 2.0362,
+        "ci_upper": 2.4054
+      },
+      "0.6": {
+        "tau": 1.4718,
+        "ci_lower": 1.3054,
+        "ci_upper": 1.6165
+      }
+    },
+    "beam_search": {
+      "0.2": {
+        "tau": 3.3877,
+        "ci_lower": 3.0379,
+        "ci_upper": 3.6596
+      },
+      "0.4": {
+        "tau": 2.1147,
+        "ci_lower": 1.9359,
+        "ci_upper": 2.2795
+      },
+      "0.6": {
+        "tau": 1.4657,
+        "ci_lower": 1.3136,
+        "ci_upper": 1.5718
+      }
+    },
+    "contrastive_search": {
+      "0.2": {
+        "tau": 3.4687,
+        "ci_lower": 3.1543,
+        "ci_upper": 3.8524
+      },
+      "0.4": {
+        "tau": 2.1414,
+        "ci_lower": 1.9696,
+        "ci_upper": 2.3336
+      },
+      "0.6": {
+        "tau": 1.3705,
+        "ci_lower": 1.2178,
+        "ci_upper": 1.544
+      }
+    },
+    "nucleus_sampling": {
+      "0.2": {
+        "tau": 3.6918,
+        "ci_lower": 3.5549,
+        "ci_upper": 4.0195
+      },
+      "0.4": {
+        "tau": 2.2463,
+        "ci_lower": 2.1229,
+        "ci_upper": 2.3388
+      },
+      "0.6": {
+        "tau": 1.4759,
+        "ci_lower": 1.3646,
+        "ci_upper": 1.5485
+      }
+    }
+  },
+  "fixed_tau_greedy": 2.2122,
+  "cohen_kappa_vs_greedy": {
+    "greedy": 1.0,
+    "beam_search": 0.8083,
+    "contrastive_search": 0.8583,
+    "nucleus_sampling": 0.7963
+  },
+  "teacher_forced_control": {
+    "greedy": {
+      "mean_max_entropy": 2.2591682,
+      "retrieval_rate_under_greedy_tau": 0.4
+    },
+    "beam_search": {
+      "mean_max_entropy": 2.2591682,
+      "retrieval_rate_under_greedy_tau": 0.4
+    },
+    "contrastive_search": {
+      "mean_max_entropy": 2.4836106,
+      "retrieval_rate_under_greedy_tau": 0.474
+    },
+    "nucleus_sampling": {
+      "mean_max_entropy": 2.2591682,
+      "retrieval_rate_under_greedy_tau": 0.4
+    }
+  }
+}
