@@ -49,7 +49,7 @@ LABELS = {
 
 def plot_figure1_tau_calibration(calib_data: dict, output_dir: str):
     """Figure 1: Calibrated tau thresholds with 95% bootstrap CIs across target rates."""
-    taus_dict = calib_data.get("calibrated_taus", calib_data)
+    taus_dict = calib_data.get("calibrated_taus", calib_data.get("dev_calibration", calib_data))
     rates = ["0.2", "0.4", "0.6"]
     decoders = ["greedy", "beam_search", "contrastive_search", "nucleus_sampling"]
 
@@ -174,7 +174,7 @@ def plot_figure3_copy_penalty(data: dict, output_dir: str):
         yval = bar.get_height()
         ax2.text(bar.get_x() + bar.get_width()/2.0, yval + 0.5, f"{yval:.1f}%", ha="center", va="bottom", fontsize=9)
 
-    plt.suptitle("Post-Retrieval Answer Decoder Degradation (Contrastive Penalty)", y=1.02)
+    plt.suptitle("Post-Retrieval Answer Decoder Comparison (RQ1c)", y=1.02)
     plt.tight_layout()
 
     png_path = os.path.join(output_dir, "figure3_answer_decoder_copy_penalty.png")

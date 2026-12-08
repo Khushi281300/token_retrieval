@@ -1,18 +1,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 .ipynb_checkpoints/
 *.egg-info/
 dist/
 build/
-
-# Ignore massive raw runs and indices
-runs/*.json
-!runs/smoke_test.json
-data/*.jsonl
-!data/sample_*.jsonl
-data/*.json
-!data/sample_*.json
-data/indices/
 repos/
-
+code/runs/
+code/data/indices/
